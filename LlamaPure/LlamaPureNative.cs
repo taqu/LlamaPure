@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 public static class LlamaPureNative
 {
     private const string LlamaDll = "llama";
+    private const string GgmlDll = "ggml";
+    private const string GgmlBaseDll = "ggml-base";
 
     public enum LlamaSplitMode : int
     {
@@ -252,11 +254,43 @@ public static class LlamaPureNative
         public IntPtr logits;   // int8_t*
     }
 
+    public enum GgmlBackendDevType
+    {
+        // CPU device using system memory
+        GGML_BACKEND_DEVICE_TYPE_CPU = 0,
+        // GPU device using dedicated memory
+        GGML_BACKEND_DEVICE_TYPE_GPU = 1,
+        // integrated GPU device using host memory
+        GGML_BACKEND_DEVICE_TYPE_IGPU = 2,
+        // accelerator devices intended to be used together with the CPU backend (e.g. BLAS or AMX)
+        GGML_BACKEND_DEVICE_TYPE_ACCEL = 3,
+        // "meta" device wrapping multiple other devices for tensor parallelism
+        GGML_BACKEND_DEVICE_TYPE_META = 4,
+    }
+
     [DllImport(LlamaDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_backend_init();
 
     [DllImport(LlamaDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_backend_free();
+
+    [DllImport(GgmlDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern UIntPtr ggml_backend_dev_count();
+
+    [DllImport(GgmlDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr ggml_backend_dev_get(UIntPtr index);
+
+    [DllImport(GgmlDll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern GgmlBackendDevType ggml_backend_dev_type(IntPtr device);
+
+    [DllImport(GgmlDll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi, ExactSpelling = true)]
+    internal static extern IntPtr ggml_backend_reg_by_name(string name);
+
+    [DllImport(GgmlBaseDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern UIntPtr ggml_backend_reg_dev_count(IntPtr registry);
+
+    [DllImport(GgmlBaseDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr ggml_backend_reg_dev_get(IntPtr registry, UIntPtr index);
 
     [DllImport(LlamaDll, CallingConvention = CallingConvention.Cdecl)]
     public static extern LlamaModelParams llama_model_default_params();

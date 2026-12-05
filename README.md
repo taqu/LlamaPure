@@ -1,6 +1,6 @@
 # LlamaPure
 
-**A dependency-free .NET Standard 2.0 P/Invoke wrapper for llama.cpp (CPU inference, Completion, and Embeddings).**
+**A .NET Standard 2.0 P/Invoke wrapper for llama.cpp with CPU, CUDA, and Vulkan support for text completion and embeddings.**
 
 [![NuGet](https://img.shields.io/nuget/v/LlamaPure.svg)](https://www.nuget.org/packages/LlamaPure)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -27,7 +27,9 @@ Everything else is left to the caller, keeping the integration footprint as smal
 |-----------|-------------|
 | Runtime   | .NET Framework 4.6.1 / 4.7.2 / 4.8, or .NET 6 / 7 / 8 / 9 / 10 |
 | Platform  | Windows x64 |
-| Backend   | CPU (llama.cpp CPU build) |
+| Backends  | CPU, CUDA, Vulkan |
+
+The bundled native libraries link CUDA and Vulkan. On Windows, the CUDA 13 cuBLAS libraries and the Vulkan loader must be discoverable even when selecting CPU. GPU inference also requires a compatible device and driver.
 
 ---
 
@@ -90,6 +92,19 @@ using (var client = new LlamaPureClient(
 
 All examples use `string` and standard managed arrays and are compatible with C# 6.0 and later.
 
+### Selecting a Backend
+
+```csharp
+using (var client = new LlamaPureClient(
+    LlamaBackend.Cuda, @"C:\models\llama-3.2-1b.Q4_K_M.gguf",
+    contextSize: 4096, gpuLayers: 20))
+{
+    Console.WriteLine(client.Complete("The capital of France is", maxNewTokens: 32));
+}
+```
+
+Use `LlamaBackend.Cpu` for CPU-only inference, `LlamaBackend.Cuda` or `LlamaBackend.Vulkan` to offload to devices exposed by that backend, or `LlamaBackend.Auto` to let llama.cpp choose. The original constructor uses automatic selection. An explicit GPU backend with no available devices throws `InvalidOperationException`.
+
 ---
 
 ## API Reference
@@ -103,7 +118,11 @@ public sealed class LlamaPureClient : IDisposable
 #### Constructor
 
 ```csharp
-LlamaPureClient(string modelPath, uint contextSize = 2048, int threads = 4)
+LlamaPureClient(string modelPath, uint contextSize = uint.MaxValue, int threads = 4,
+    bool enableEmbeddings = false)
+
+LlamaPureClient(LlamaBackend backend, string modelPath, uint contextSize = uint.MaxValue,
+    int threads = 4, bool enableEmbeddings = false, int gpuLayers = -1)
 ```
 
 Initializes the llama backend, loads the GGUF model, and creates an inference context. Throws `InvalidOperationException` if the model cannot be loaded.
@@ -111,8 +130,11 @@ Initializes the llama backend, loads the GGUF model, and creates an inference co
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `modelPath` | `string` | — | Absolute or relative path to a `.gguf` model file |
-| `contextSize` | `uint` | `2048` | Maximum context length in tokens (KV-cache size) |
+| `backend` | `LlamaBackend` | `Auto` via the original constructor | Backend used for inference |
+| `contextSize` | `uint` | `uint.MaxValue` | Context length in tokens. The default uses the model's training context length |
 | `threads` | `int` | `4` | Number of CPU threads used during generation |
+| `enableEmbeddings` | `bool` | `false` | Enable embedding extraction |
+| `gpuLayers` | `int` | `-1` | Offload all layers with `-1` or limit offload with a positive count. Use `0` to disable layer offload in automatic mode. CPU mode always uses zero GPU layers |
 
 #### `Complete`
 
@@ -136,7 +158,7 @@ Tokenizes `text`, executes a single forward pass with embeddings enabled, and re
 void Dispose()
 ```
 
-Releases the inference context and model, and frees the llama backend. Idempotent — safe to call multiple times.
+Releases the inference context and model. Shared llama backend resources are freed when the last client is disposed. Calling `Dispose` multiple times is safe.
 
 ---
 
