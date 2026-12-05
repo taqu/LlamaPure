@@ -3,18 +3,22 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using static LlamaPureNative;
 
 namespace LlamaPure
 {
     public sealed class LlamaPureClient : IDisposable
     {
+        private static readonly object BackendLock = new object();
+        private static int _backendUsers;
+
         private IntPtr _model;
         private IntPtr _ctx;
         private IntPtr _vocab;
         private int _nVocab;
         private int _nEmbd;
-        private bool _disposed;
+        private int _disposed;
         private readonly int _maxChunkSize;
 
         public static LlamaPureNative.LlamaModelParams GetDefaultParams()
@@ -22,46 +26,127 @@ namespace LlamaPure
             return LlamaPureNative.llama_model_default_params();
         }
 
-        public LlamaPureClient(string modelPath, uint contextSize = uint.MaxValue, int threads = 4, bool enableEmbeddings = false)
+        private static int GetIGPU()
         {
-            if (string.IsNullOrEmpty(modelPath)) {
+            ulong count = (ulong)ggml_backend_dev_count();
+            int gpuIndex = 0;
+
+            for(ulong i = 0; i < count; i++) {
+                IntPtr dev = ggml_backend_dev_get((UIntPtr)i);
+                if(dev == IntPtr.Zero){
+                    continue;
+                }
+                GgmlBackendDevType type = ggml_backend_dev_type(dev);
+
+                if(type == GgmlBackendDevType.GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    return gpuIndex;
+                }
+
+                if(type == GgmlBackendDevType.GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    gpuIndex++;
+                }
+            }
+            return 0;
+        }
+
+        public LlamaPureClient(string modelPath, uint contextSize = uint.MaxValue, int threads = 4, bool enableEmbeddings = false, bool preferIGPU = false, int gpuLayers = -1)
+            : this(LlamaBackend.Cpu, modelPath, contextSize, threads, enableEmbeddings, preferIGPU?GetIGPU():0, gpuLayers)
+        {
+        }
+
+        public LlamaPureClient(LlamaBackend backend, string modelPath, uint contextSize = uint.MaxValue, int threads = 4, bool enableEmbeddings = false, int mainGPU=0, int gpuLayers = -1)
+        {
+            if (string.IsNullOrEmpty(modelPath))
                 throw new ArgumentException("Model path must not be null or empty.", nameof(modelPath));
-            }
 
-            LlamaPureNative.llama_backend_init();
+            if (!Enum.IsDefined(typeof(LlamaBackend), backend))
+                throw new ArgumentOutOfRangeException(nameof(backend));
+            if (gpuLayers < -1 || (backend == LlamaBackend.Cpu && gpuLayers > 0) ||
+                ((backend == LlamaBackend.Cuda || backend == LlamaBackend.Vulkan) && gpuLayers == 0))
+                throw new ArgumentOutOfRangeException(nameof(gpuLayers), "The GPU layer count is invalid for the selected backend.");
 
-            LlamaPureNative.LlamaModelParams modelParams = LlamaPureNative.llama_model_default_params();
-            modelParams.load_mode = LlamaPureNative.LlamaLoadMode.None;
-            _model = LlamaPureNative.llama_model_load_from_file(modelPath, modelParams);
-            if (_model == IntPtr.Zero)
-                throw new InvalidOperationException($"Failed to load model from '{modelPath}'.");
-
-            _vocab = LlamaPureNative.llama_model_get_vocab(_model);
-            if (_vocab == IntPtr.Zero)
-                throw new InvalidOperationException("Failed to get vocabulary from model.");
-
-            if (uint.MaxValue == contextSize)
+            AcquireBackend();
+            try
             {
-                contextSize = (uint)LlamaPureNative.llama_model_n_ctx_train(_model);
-            }
-            _maxChunkSize = (int)contextSize;
-            _nVocab = LlamaPureNative.llama_vocab_n_tokens(_vocab);
-            _nEmbd = LlamaPureNative.llama_model_n_embd(_model);
+                LlamaModelParams modelParams = llama_model_default_params();
+                modelParams.load_mode = LlamaLoadMode.None;
+                modelParams.main_gpu = mainGPU;
+                if (backend != LlamaBackend.Auto || gpuLayers != -1) {
+                    modelParams.n_gpu_layers = backend == LlamaBackend.Cpu ? 0 : gpuLayers;
+                }
+                _model = LoadModel(modelPath, modelParams, backend);
+                if (_model == IntPtr.Zero)
+                    throw new InvalidOperationException($"Failed to load model from '{modelPath}'.");
 
-            LlamaContextParams ctxParams = LlamaPureNative.llama_context_default_params();
-            ctxParams.n_ctx       = contextSize;
-            ctxParams.n_batch     = contextSize;
-            ctxParams.n_ubatch    = contextSize;
-            ctxParams.n_threads   = threads;
-            if (enableEmbeddings)
+                _vocab = llama_model_get_vocab(_model);
+                if (_vocab == IntPtr.Zero)
+                    throw new InvalidOperationException("Failed to get vocabulary from model.");
+
+                if (contextSize == uint.MaxValue)
+                    contextSize = (uint)llama_model_n_ctx_train(_model);
+
+                _maxChunkSize = (int)contextSize;
+                _nVocab = llama_vocab_n_tokens(_vocab);
+                _nEmbd = llama_model_n_embd(_model);
+
+                LlamaContextParams ctxParams = llama_context_default_params();
+                ctxParams.n_ctx = contextSize;
+                ctxParams.n_batch = contextSize;
+                ctxParams.n_ubatch = contextSize;
+                ctxParams.n_threads = threads;
+                if (enableEmbeddings)
+                {
+                    ctxParams.pooling_type = LlamaPoolingType.Mean;
+                    ctxParams.embeddings = 1;
+                }
+
+                _ctx = llama_init_from_model(_model, ctxParams);
+                if (_ctx == IntPtr.Zero)
+                    throw new InvalidOperationException("Failed to create llama context.");
+            }
+            catch
             {
-                ctxParams.pooling_type = LlamaPureNative.LlamaPoolingType.Mean;
-                ctxParams.embeddings   = 1;
+                Dispose();
+                throw;
+            }
+        }
+
+        private static void AcquireBackend()
+        {
+            lock (BackendLock)
+            {
+                if (_backendUsers == 0)
+                    llama_backend_init();
+                _backendUsers++;
+            }
+        }
+
+        private static unsafe IntPtr LoadModel(string modelPath, LlamaModelParams modelParams, LlamaBackend backend)
+        {
+            if (backend == LlamaBackend.Auto)
+                return llama_model_load_from_file(modelPath, modelParams);
+
+            int deviceCount = 0;
+            IntPtr registry = IntPtr.Zero;
+            if (backend != LlamaBackend.Cpu)
+            {
+                registry = ggml_backend_reg_by_name(backend.ToString());
+                if (registry != IntPtr.Zero)
+                    deviceCount = checked((int)ggml_backend_reg_dev_count(registry).ToUInt64());
+                if (deviceCount == 0)
+                    throw new InvalidOperationException($"The {backend} backend has no available devices. Check the driver and native runtime dependencies.");
             }
 
-            _ctx = LlamaPureNative.llama_init_from_model(_model, ctxParams);
-            if (_ctx == IntPtr.Zero)
-                throw new InvalidOperationException("Failed to create llama context.");
+            // llama.cpp expects a null-terminated list of offload devices. An empty list forces CPU.
+            var devices = new IntPtr[deviceCount + 1];
+            for (int index = 0; index < deviceCount; index++)
+                devices[index] = ggml_backend_reg_dev_get(registry, (UIntPtr)(uint)index);
+
+            fixed (IntPtr* deviceList = devices)
+            {
+                modelParams.devices = (IntPtr)deviceList;
+                return llama_model_load_from_file(modelPath, modelParams);
+            }
         }
 
         static float[] NormalizeL2(float[] vector)
@@ -255,8 +340,7 @@ namespace LlamaPure
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
             if (_ctx != IntPtr.Zero)
             {
@@ -270,7 +354,11 @@ namespace LlamaPure
                 _model = IntPtr.Zero;
             }
 
-            LlamaPureNative.llama_backend_free();
+            lock (BackendLock)
+            {
+                if (--_backendUsers == 0)
+                    llama_backend_free();
+            }
         }
 
         private int[] Tokenize(string text, bool addSpecial)
@@ -390,7 +478,7 @@ namespace LlamaPure
 
         private void ThrowIfDisposed()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(LlamaPureClient));
         }
     }

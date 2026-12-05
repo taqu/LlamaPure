@@ -18,7 +18,7 @@ namespace LlamaPure.Test
         [Fact]
         public void Initialization_InvalidPath_ThrowsOrReturnsError()
         {
-            var ex = Assert.ThrowsAny<Exception>(() =>
+            Exception ex = Assert.ThrowsAny<Exception>(() =>
             {
                 using var client = new LlamaPureClient("/nonexistent/model.gguf");
             });
@@ -83,7 +83,7 @@ namespace LlamaPure.Test
             var client = new LlamaPureClient(ModelPath);
             client.Dispose();
 
-            var ex = Record.Exception(() => client.Dispose());
+            Exception ex = Record.Exception(() => client.Dispose());
             Assert.Null(ex);
         }
     }
